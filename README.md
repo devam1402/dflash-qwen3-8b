@@ -209,3 +209,71 @@ unset PYTORCH_CUDA_ALLOC_CONF
   --gpu-memory-utilization 0.85 \
   --max-model-len 4096 \
   --port 8000
+
+
+Tuning note ($k = 3$): Because positions 0–2 account for 95.8% of accepted tokens on Run C, test "num_speculative_tokens":3 in the JSON config above to cut tail draft compute without retraining.Launching the target-only baselineBashexport CUDA_VISIBLE_DEVICES=0
+unset PYTORCH_CUDA_ALLOC_CONF
+/workspace/dflash-qwen3-8b/.venv-serve/bin/python -m vllm.entrypoints.cli.main serve \
+  /workspace/vast-teal-stoat/models/Qwen3-8B \
+  --gpu-memory-utilization 0.85 \
+  --max-model-len 4096 \
+  --port 8000Smoke request and live Prometheus telemetryBashcurl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "/workspace/vast-teal-stoat/models/Qwen3-8B",
+    "messages": [{"role": "user", "content": "Explain speculative decoding in one paragraph."}],
+    "max_tokens": 64,
+    "temperature": 0.0
+  }'Bashcurl -s http://127.0.0.1:8000/metrics | grep -E "spec_decode|accepted"Operational notes for server restartsBashkillall -9 python python3 2>/dev/null || pkill -9 -f python || true
+fuser -k -9 8000/tcp 2>/dev/null || true
+rm -f /tmp/vllm_dist_* 2>/dev/null || true
+sleep 2
+nvidia-smi --query-gpu=memory.used,memory.total --format=csvBenchmarking methodologyEvery reported speedup must compare speculative serving against a live target-only baseline under identical GPU hardware, max_model_len, sampling settings, prompt set, warmup pass, and concurrency.Repository structureText/workspace/dflash-qwen3-8b-src/
+├── configs/
+│   └── train_dflash_qwen3_8b.yaml
+├── scripts/
+│   ├── prepare_dflash_training.py
+│   ├── race_rebuild.sh
+│   └── run_583_generalization.sh
+├── comprehensive_benchmark.py
+├── run_eval.py
+├── artifacts/
+│   ├── data-final/
+│   │   └── prepared-500/
+│   └── training/
+│       ├── dflash-qwen3-8b-500/
+│       └── dflash-qwen3-8b-full/
+├── logs/
+└── README.md
+
+/workspace/vast-teal-stoat/
+├── models/Qwen3-8B/
+├── dflash-qwen3-8b-long-583/2/
+└── dflash-backups/Reproducibility and environmentExtraction contract (Run C)Bash--speculative_config '{"method":"extract_hidden_states","num_speculative_tokens":1,"draft_model_config":{"hf_config":{"eagle_aux_hidden_state_layer_ids":[2,10,18,26,34,36]}}}'Stop the vLLM extraction server and verify GPU memory is freed before starting training.Historical Run B training command (4-layer reference)Bashsource /workspace/dflash-qwen3-8b/.venv-train/bin/activate
+python -m speculators.train \
+  --config artifacts/upstream-dflash-train.yaml \
+  --data-path artifacts/data-final/prepared-500 \
+  --total-seq-len 2000 \
+  --max-anchors 512 \
+  --gradient-checkpointing \
+  --num-workers 0 \
+  --on-missing raise \
+  --target-layer-ids 2 10 18 26 \
+  --save-path artifacts/training/dflash-qwen3-8b-500 \
+  --epochs 3Limitations and next stepsCurrent limitations
+Small training corpus (583 rows): serving EAL plateaus at 1.515 (vs. 3.921 validation).
+Draft-depth overhead at $k = 7$: Positions 4–6 contribute only ~1% of accepted tokens.
+Single-concurrency evaluation only.
+Recommended next steps
+Run a num_speculative_tokens sweep ($k = 3, 4, 5$ vs. 7).
+Scale the dataset from 583 to 5,000–10,000 sequences.
+Run the full concurrency and goodput matrix ($C = 1, 4, 8, 16$).
+Publish the scaled five-layer checkpoint to Hugging Face.
+Success criteriaThe project is considered production-reproducible when another engineer can:
+Recreate the training dataset and six-slot hidden-state cache on NFS.
+Train the five-auxiliary-layer DFlash checkpoint.
+Load and serve the checkpoint in vLLM 0.31.0.
+Reproduce empirical serving EAL and per-position acceptance from /metrics.
+Compare target-only and speculative serving under identical workloads at $C = 1, 4, 8, 16$.
+Inspect published latency, throughput, and SLO goodput tables.
+Appendix: D-PACE and MuonD-PACE loss impactD-PACE (Dynamic Position-Aware Cross-Entropy) applies a position-dependent weighting to the standard cross-entropy loss inside each draft block. With dpace_alpha = 0.5, earlier positions inside the block receive higher loss weight than later positions. This matches the observed acceptance distribution (67% of accepted tokens are at position 0, 88.4% cumulative by position 1).On Run C the combination of D-PACE + CE produced the lowest validation loss (0.890) and highest validation EAL (3.921) of any configuration tried. The weighting encourages the model to prioritize high-probability early tokens, which dominate real serving acceptance.Muon optimizerMuon was used for all 2-D weight matrices (36 parameters) while AdamW handled the remaining 22 parameters (embeddings, norms, biases). Settings: muon_lr = 6e-4, momentum 0.95, weight decay 0.1, 5 Newton-Schulz iterations, match_rms_adamw learning-rate scaling.Muon’s matrix-aware update produced stable training on the 5-layer DFlash model and contributed to the large drop in validation loss from Run B (1.709) to Run C (0.890). No ablation against pure AdamW was performed in this project; Muon is retained as the locked optimizer because it is the upstream DFlash default and trained without divergence.
