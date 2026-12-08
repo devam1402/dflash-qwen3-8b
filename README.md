@@ -71,3 +71,141 @@ Run A and Run B served as early infrastructure bring-up runs (with Run B using o
 Each saved Run B tensor had shape `(sequence_length, 5, 4096)`. This Speculators build reserves and drops the final verifier state slot before the draft projection, leaving Run B with only four feature layers (\(4 \times 4096 = 16384\)) instead of the five-layer projection width (\(5 \times 4096 = 20480\)).
 
 Following the six-slot extraction contract, Run C extracted six layer IDs — `[2, 10, 18, 26, 34, 36]` — via vLLM's `extract_hidden_states` mode, allowing all five intended auxiliary layers `[2, 10, 18, 26, 34]` to feed the draft projection. At serving time, vLLM confirms this contract in startup logs:
+
+
+## Locked v0.1 configuration
+
+| Parameter | Locked value |
+|-----------|--------------|
+| Target model | `Qwen/Qwen3-8B` |
+| Speculator | DFlash (`DFlashDraftModel`) |
+| Extraction layer IDs | `[2, 10, 18, 26, 34, 36]` (6 slots) |
+| Auxiliary hidden layers | `[2, 10, 18, 26, 34]` (5 layers) |
+| DFlash layers | 5 |
+| Draft vocabulary | 32,000 |
+| Block size | 8 |
+| Speculative tokens | 7 (sweep to 3, 4, 5 planned) |
+| Maximum anchors | 3,072 |
+| Training sequence length | 8,192 |
+| Training epochs | 3 (Run C ran 5 epochs; minimum loss at Epoch 3 / index 2) |
+| Learning rate | 6e-4 |
+| Optimizer | Muon (`muon_lr=6e-4`, momentum 0.95, weight decay 0.1, 5 Newton-Schulz steps, `match_rms_adamw`) + AdamW on remaining parameters |
+| Loss | Cross-entropy with D-PACE, `dpace_alpha=0.5` |
+| Scheduler | Cosine |
+| Random seed | 42 |
+| Training precision | BF16 |
+
+## Training results
+
+### Run A — 165 filtered rows (historical)
+
+Best checkpoint recorded at epoch 2 (`artifacts/training/dflash-qwen3-8b-full`, global step 138):
+
+- Validation loss: 1.892
+- Validation full accuracy: 7.16% (Pos 1: 18.0%, Pos 2: 8.6%, Pos 3: 5.7%, Pos 4: 5.1%, Pos 5: 4.5%, Pos 6: 4.2%, Pos 7: 4.0%)
+- Validation EAL: 1.208 (a later pass reached 1.314, loss 1.845, Pos 1 24.9%)
+- Serving EAL: 1.21 (11 / 364 drafted tokens accepted)
+
+### Run B — 500 truncated conversations, 4 layers (historical)
+
+Best checkpoint saved at epoch 2 (`artifacts/training/dflash-qwen3-8b-500/checkpoint_best`, feature layers `[2, 10, 18, 26]`):
+
+- Validation loss: 1.709
+- Validation full accuracy: 13.2% (Pos 1: 34.0%, Pos 2: 20.6%, Pos 3: 12.8%, Pos 4: 8.7%, Pos 5: 6.6%, Pos 6: 5.0%, Pos 7: 4.2%)
+- Validation EAL: 1.492
+- Serving EAL: 1.50 (21 / 294 drafted tokens accepted; Pos 1: 40.5%, Pos 2: 9.5%, Pos 3–7: 0%)
+
+### Run C — 583 long sequences, 5 auxiliary layers (current best)
+
+Trained for 5 epochs with SDPA attention and a sample-level validation split on all 583 cached hidden-state rows (`[2, 10, 18, 26, 34, 36]` extracted; `[2, 10, 18, 26, 34]` fed to the draft model).
+
+| Metric | Run C Result |
+|--------|--------------|
+| Checkpoint path | `/workspace/vast-teal-stoat/dflash-qwen3-8b-long-583/2` (`checkpoint_best`) |
+| Selected epoch | Epoch 3 (directory index 2) |
+| Minimum validation loss | 0.890 |
+| Selected checkpoint validation EAL | 3.921 |
+| Peak validation EAL (across 5 epochs) | 4.037 |
+| Auxiliary layers verified in vLLM | `(2, 10, 18, 26, 34)` |
+
+**Validation EAL vs. Serving EAL**: Run C reached 3.921 validation EAL on the held-out sample split, while live autoregressive serving on unseen out-of-distribution technical prompts measured 1.515 EAL. Two factors drive this gap: (1) domain shift from a 583-sequence training corpus to open-ended systems/code/theory queries, and (2) formatting differences between training prompt envelopes and bare user chat requests. Despite the gap, Run C achieves a consistent wall-clock speedup across every tested domain.
+
+## Serving measurement and head-to-head benchmark
+
+### Benchmark setup
+
+- **Engine**: vLLM 0.31.0 (V1 Engine, V2 Model Runner, FlashAttention v2, BF16)
+- **Target model**: `/workspace/vast-teal-stoat/models/Qwen3-8B` (`Qwen3ForCausalLM`, 15.26 GiB)
+- **Draft model**: `/workspace/vast-teal-stoat/dflash-qwen3-8b-long-583/2` (`DFlashDraftModel`, 2.20 GiB)
+- **Serving configuration**: `--gpu-memory-utilization 0.85`, `--max-model-len 4096`, `num_speculative_tokens = 7` (DFlash) vs. no `--speculative-config` (Baseline)
+- **Workload**: 6 held-out technical domains, temperature = 0.0, `max_tokens = 300` per prompt (1,800 output tokens total), concurrency \(C = 1\), preceded by a warmup pass to prime CUDA graphs.
+
+### Head-to-head throughput: Target-only baseline vs. Run C DFlash (\(k = 7\))
+
+| Task / Domain | Target-Only Baseline | DFlash Run C (Ckpt 2) | Net Speedup | Latency Saved (300 tok) |
+|---------------|----------------------|-----------------------|-------------|-------------------------|
+| Theory: KV Cache | 48.10 tok/s | 80.93 tok/s | 1.68× | 2.53 s |
+| Code: Thread-Safe LRU | 48.12 tok/s | 60.72 tok/s | 1.26× | 1.29 s |
+| Code: PyTorch Module | 48.10 tok/s | 60.08 tok/s | 1.25× | 1.25 s |
+| Systems: Consensus | 48.11 tok/s | 57.82 tok/s | 1.20× | 1.05 s |
+| Systems: Paging | 48.14 tok/s | 57.06 tok/s | 1.19× | 0.98 s |
+| Reasoning: Algorithms | 48.09 tok/s | 55.68 tok/s | 1.16× | 0.85 s |
+| **Overall Aggregate (1,800 tok)** | **48.11 tok/s** | **61.07 tok/s** | **1.27×** | **7.95 s total** |
+
+**Run-to-run stability**: Two back-to-back DFlash passes produced 60.89 tok/s (1.508 EAL, 605 accepted / 1,190 draft steps) and 61.07 tok/s (1.515 EAL, 610 accepted / 1,185 draft steps). The target-only baseline showed near-zero variance across all six prompts (48.09–48.14 tok/s).
+
+### Speculative acceptance telemetry (Run C, \(k = 7\), 1,800 tokens)
+
+Captured from vLLM's Prometheus `/metrics` endpoint across 1,185 verification draft rounds (610 accepted draft tokens total):
+
+\[
+\text{Empirical Serving EAL} = 1 + \frac{610}{1185} = 1.515 \text{ tokens/step}
+\]
+
+| Draft Position | Accepted Tokens | Share of Accepted | Cumulative Share |
+|----------------|-----------------|-------------------|------------------|
+| Position 0 | 409 | 67.0% | 67.0% |
+| Position 1 | 130 | 21.3% | 88.4% |
+| Position 2 | 46 | 7.5% | 95.8% |
+| Position 3 | 19 | 3.1% | 98.9% |
+| Position 4 | 4 | 0.7% | 99.7% |
+| Position 5 | 1 | 0.2% | 99.8% |
+| Position 6 | 1 | 0.2% | 100.0% |
+
+### Cross-run progression summary
+
+| Metric | Run A (165 rows) | Run B (500 rows, 4-layer) | Run C (583 rows, 5-layer) |
+|--------|------------------|---------------------------|---------------------------|
+| Validation loss | 1.892 | 1.709 | 0.890 |
+| Validation EAL | 1.208 | 1.492 | 3.921 (peak 4.037) |
+| Serving EAL (live) | 1.21 | 1.50 | 1.515 |
+| Accepted / draft activity | 11 / 364 drafted | 21 / 294 drafted | 610 / 1,185 rounds |
+| Measured \(C = 1\) speedup | Not measured | Not measured | 1.27× (61.07 vs 48.11 tok/s) |
+
+## Serving with vLLM
+
+### Recorded environment
+
+| Item | Value |
+|------|-------|
+| GPU | NVIDIA RTX PRO 4500 Blackwell, 32 GB VRAM |
+| Python | 3.12 |
+| PyTorch | 2.13.0+cu130 |
+| vLLM | 0.31.0 (V1 Engine, V2 Model Runner) |
+| Speculators | 0.9.0a72 |
+| Project path | `/workspace/dflash-qwen3-8b-src` |
+| Persistent NFS storage | `/workspace/vast-teal-stoat` |
+| Training environment | `/workspace/dflash-qwen3-8b/.venv-train` |
+| Serving environment | `/workspace/dflash-qwen3-8b/.venv-serve` |
+
+### Launching DFlash speculative serving
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+unset PYTORCH_CUDA_ALLOC_CONF
+/workspace/dflash-qwen3-8b/.venv-serve/bin/python -m vllm.entrypoints.cli.main serve \
+  /workspace/vast-teal-stoat/models/Qwen3-8B \
+  --speculative-config '{"method":"dflash","model":"/workspace/vast-teal-stoat/dflash-qwen3-8b-long-583/2","num_speculative_tokens":7}' \
+  --gpu-memory-utilization 0.85 \
+  --max-model-len 4096 \
+  --port 8000
